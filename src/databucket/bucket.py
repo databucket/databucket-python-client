@@ -73,9 +73,7 @@ class Bucket(Generic[T]):
         return int((result or {}).get("total", 0))
 
     def _fetch_page(self, rules: Rules, page: int, limit: int, sort: str, count: bool = True) -> Page[T]:
-        path = f"{self._path}/get?page={page}&limit={limit}&sort={quote(sort, safe='')}"
-        if not count:
-            path += "&count=false"
+        path = f"{self._path}/get?page={page}&limit={limit}&sort={quote(sort, safe='')}&count={str(count).lower()}"
         result = self._databucket._call("POST", path, rules.to_body()) or {}
         # not counted (count=false): no 'total' and 'totalPages' in the response
         counted = "total" in result
@@ -97,7 +95,7 @@ class Bucket(Generic[T]):
         body = dict(rules.to_body())
         if for_user is not None:
             body["targetOwnerUsername"] = for_user
-        query = f"limit={limit}&sort={quote(sort, safe='')}" + ("" if count else "&count=false")
+        query = f"limit={limit}&sort={quote(sort, safe='')}" + f"&count={str(count).lower()}"
         result = self._databucket._call("POST", f"{self._path}/reserve?{query}", body) or {}
         # not counted (count=false): no 'available' in the response
         return Reservation(rows=self._rows(result.get("data")), available=int(result.get("available", -1)))
