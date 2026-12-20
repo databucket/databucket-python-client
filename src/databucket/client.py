@@ -5,7 +5,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, TypeVar
 
 import requests
@@ -18,6 +18,10 @@ from .rules import _value
 API_VERSION_HEADER = "Databucket-Api-Version"
 _API_VERSION = "2"
 _USER_AGENT = "databucket-python-client/2"
+#: Sent by Databucket 4.3.0+ with the answers to a request with an API token: when the token expires.
+TOKEN_EXPIRES_HEADER = "Databucket-Token-Expires"
+#: A warning is given once when the API token expires within this time.
+_EXPIRY_WARNING = timedelta(days=14)
 
 T = TypeVar("T")
 
@@ -48,10 +52,13 @@ class Databucket:
     :param sso_token: sign in with an access token of the identity provider (OAuth2 client credentials of a ROBOT
         account), exchanged for a Databucket token (``POST /api/public/sso/token-exchange``); called on every
         sign-in, so it can fetch a fresh token
-    :param token: a Databucket token you already have (no sign-in; it is not renewed)
+    :param token: a Databucket token you already have (no sign-in; it is not renewed): an API token (``dbk_...``,
+        Databucket 4.3.0+, made by an admin in Settings → Users → API tokens, valid up to a year) or a sign-in token
     :param project: the project by id or by name (needed only when the user has several projects)
     :param timeout: timeout of each request in seconds (default 30)
     :param session: your own ``requests.Session``, e.g. with a proxy or certificates
+    :param on_token_expiring: called once when the API token expires within 14 days (default: a warning of the
+        logger ``databucket``), so a new one is asked for in time
     """
 
     def __init__(
@@ -65,6 +72,7 @@ class Databucket:
         project: int | str | None = None,
         timeout: float = 30.0,
         session: requests.Session | None = None,
+        on_token_expiring: Callable[[datetime], None] | None = None,
     ) -> None:
         if not url or not url.strip():
             raise ValueError("The Databucket url is empty")
@@ -75,6 +83,9 @@ class Databucket:
         self._project_name = project if isinstance(project, str) else None
         self._current_token = token
         self._current_project: Project | None = None
+        self._token_expires_at: datetime | None = None
+        self._expiry_warned = False
+        self._on_token_expiring = on_token_expiring or _warn_token_expiring
         self._lock = threading.Lock()
         # data rows are changed with PATCH (Databucket 3.26.0+); an older server answers 405, then PUT, from then on
         self._change_with_put = False
@@ -132,6 +143,11 @@ class Databucket:
         """The project the client works in (signs in if not done yet); None when only a token was given."""
         self.token()
         return self._current_project
+
+    def token_expires_at(self) -> datetime | None:
+        """When the API token expires, as the server tells it (Databucket 4.3.0+, header ``Databucket-Token-Expires``);
+        None before the first call and for a sign-in token."""
+        return self._token_expires_at
 
     def token(self) -> str:
         """The current access token (signs in if needed)."""
@@ -200,6 +216,13 @@ class Databucket:
             data = json.dumps(body, default=_json_default)
         status, text = self._send(method, path, headers, data)
 
+        if status == 401 and self._sign_in_fn is None:
+            raise DatabucketError(
+                401,
+                "The token was refused: an API token expired or was revoked, or its user was disabled or left the"
+                f" project ({method} {path.split('?')[0]})",
+                text,
+            )
         if status == 401 and retry and self._sign_in_fn is not None:
             # the token expired: sign in again once
             with self._lock:
@@ -235,8 +258,23 @@ class Databucket:
         except requests.RequestException as e:
             raise DatabucketError(0, f"{method} {url} failed: {e}") from e
         log.debug("%s %s -> %s (%d ms)", method, url, response.status_code, (time.monotonic() - start) * 1000)
+        self._read_token_expiry(response.headers.get(TOKEN_EXPIRES_HEADER))
         response.encoding = response.encoding or "utf-8"
         return response.status_code, response.text
+
+    def _read_token_expiry(self, value: str | None) -> None:
+        if not value:
+            return
+        try:
+            expires_at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        self._token_expires_at = expires_at
+        if not self._expiry_warned and expires_at < datetime.now(timezone.utc) + _EXPIRY_WARNING:
+            self._expiry_warned = True
+            self._on_token_expiring(expires_at)
 
     def _handle(self, method: str, path: str, status: int, text: str) -> Any:
         parsed = _parse(text)
@@ -267,3 +305,11 @@ def _json_default(value: Any) -> Any:
     if isinstance(value, date):
         return _value(value)
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+def _warn_token_expiring(expires_at: datetime) -> None:
+    log.warning(
+        "The Databucket API token expires at %s: ask an admin of the project for a new one"
+        " (Settings > Users > API tokens)",
+        expires_at.isoformat(),
+    )

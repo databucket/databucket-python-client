@@ -8,7 +8,7 @@ data from your automated tests (pytest, Robot Framework libraries, Behave, scrip
 - Python 3.10+, one dependency (`requests`), type hints included
 - API version 2 of Databucket (3.13.0 or newer; history search and history for ROBOT accounts: 3.14.0)
 - Sign-in with a password or with a token of your identity provider (SSO robot accounts, Databucket 3.10.0+);
-  the token is renewed when it expires
+  the token is renewed when it expires; or an API token (Databucket 4.3.0+) - no password at all
 - Parallel tests never reserve the same row; one client can be shared by threads
 
 ```
@@ -179,7 +179,8 @@ Databucket(
     "https://databucket.example.com",
     username="tests-robot", password=password,   # POST /api/public/signin
     # or: sso_token=fetch_token_from_idp,         # POST /api/public/sso/token-exchange (client credentials of a ROBOT)
-    # or: token=databucket_token,                 # a token you already have (not renewed)
+    # or: token=os.environ["DATABUCKET_TOKEN"],   # an API token (dbk_..., 4.3.0+) or a token you already have (not renewed)
+    on_token_expiring=notify,                     # the API token ends within 14 days (default: a logged warning)
     project=15,                                   # or "Acme Shop"
     timeout=10,                                   # per request, seconds (default 30)
     session=my_session,                           # your requests.Session, e.g. with a proxy or certificates
@@ -188,6 +189,22 @@ Databucket(
 
 Each request is logged at DEBUG level by the logger `databucket`
 (`logging.getLogger("databucket").setLevel(logging.DEBUG)`).
+
+## API tokens
+
+Databucket 4.3.0+: an admin of the project makes a token of your robot user in **Settings → Users → API tokens**,
+valid for up to a year, so the tests need no password:
+
+```python
+databucket = Databucket(
+    "https://databucket.example.com",
+    token=os.environ["DATABUCKET_TOKEN"],  # dbk_...; the token holds the project
+)
+```
+
+The client warns once (the logger `databucket`, or your `on_token_expiring`) when the token expires within 14 days;
+`token_expires_at()` tells when. A refused token (expired, revoked, the user disabled or out of the project) raises a
+`DatabucketError` with the status 401 that says so.
 
 ## Build
 
